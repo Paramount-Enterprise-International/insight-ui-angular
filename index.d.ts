@@ -3759,7 +3759,13 @@ type IResetPasswordResponse = {
 declare class IAuthService {
     private readonly api;
     private readonly config;
+    constructor();
     private get identityUrl();
+    /**
+     * Log in against the identity host. Failed-login lockout is enforced by the
+     * server only: a locked account answers 423 with `retryAfter` (seconds) in
+     * the body, which is passed through unchanged.
+     */
     login(username: string, password: string, recaptchaToken?: string, isChallengeResponse?: boolean): Observable<ILoginResponse>;
     /** Silently refresh the access token via the HttpOnly session cookie. */
     refresh(): Observable<IRefreshResponse>;
@@ -3805,9 +3811,6 @@ declare class IAuthService {
     validateResetToken(token: string): Observable<IValidateResetTokenResponse>;
     /** Submit a new password using the reset token (`POST /auth/reset-password`). */
     resetPassword(token: string, newPassword: string, confirmPassword: string): Observable<IResetPasswordResponse>;
-    private getLockoutData;
-    private recordFailedAttempt;
-    private resetLockout;
     static ɵfac: i0.ɵɵFactoryDeclaration<IAuthService, never>;
     static ɵprov: i0.ɵɵInjectableDeclaration<IAuthService>;
 }

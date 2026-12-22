@@ -13827,14 +13827,30 @@ i0.ɵɵngDeclareClassMetadata({ minVersion: "12.0.0", version: "20.3.34", ngImpo
         }] });
 
 /**
- * Login lockout constants (local, client-side supplement to Keycloak
- * brute-force protection). 5 failed attempts → 1-minute suspend; counter
- * resets after 12h idle or a successful login.
+ * Prefix of the sessionStorage keys written by the former browser-only login
+ * lockout (removed). Login lockout is enforced by the identity server only;
+ * leftover keys are deleted once when the service is created.
  */
-const MAX_LOGIN_ATTEMPTS = 5;
-const LOCKOUT_DURATION_MS = 1 * 60 * 1000;
-const IDLE_RESET_MS = 12 * 60 * 60 * 1000;
-const LOCK_STORAGE_KEY = 'iam.mock.login_lockout';
+const LEGACY_LOCK_STORAGE_PREFIX = 'iam.mock.login_lockout';
+/** Delete leftover keys of the former browser-only login lockout. Never throws. */
+function clearLegacyLockoutKeys() {
+    try {
+        if (typeof sessionStorage === 'undefined') {
+            return;
+        }
+        const keys = [];
+        for (let i = 0; i < sessionStorage.length; i++) {
+            const key = sessionStorage.key(i);
+            if (key?.startsWith(LEGACY_LOCK_STORAGE_PREFIX)) {
+                keys.push(key);
+            }
+        }
+        keys.forEach((key) => sessionStorage.removeItem(key));
+    }
+    catch {
+        // Storage not available (private mode, blocked site data): nothing to clean.
+    }
+}
 /**
  * Auth facade against the configured identity host (`api.identity`) - typically
  * a Mode-2 proxy (Keycloak is never exposed to the frontend) or an app's own
@@ -13847,38 +13863,24 @@ const LOCK_STORAGE_KEY = 'iam.mock.login_lockout';
 class IAuthService {
     api = inject(IApiService);
     config = inject(I_AUTH_CONFIG);
+    constructor() {
+        clearLegacyLockoutKeys();
+    }
     get identityUrl() {
         return requireIdentityHost(this.config);
     }
+    /**
+     * Log in against the identity host. Failed-login lockout is enforced by the
+     * server only: a locked account answers 423 with `retryAfter` (seconds) in
+     * the body, which is passed through unchanged.
+     */
     login(username, password, recaptchaToken, isChallengeResponse) {
-        const cleanUsername = username.trim().toLowerCase();
-        const lockData = this.getLockoutData(cleanUsername);
-        if (lockData.lockedUntil && lockData.lockedUntil > Date.now()) {
-            const retryAfter = Math.ceil((lockData.lockedUntil - Date.now()) / 1000);
-            return throwError(() => ({
-                status: 423,
-                message: 'Login access is temporarily restricted. Please try again in a few moments.',
-                detail: 'Login access is temporarily restricted. Please try again in a few moments.',
-                retryAfter,
-            }));
-        }
-        return this.api
-            .post(getAuthEndpointPath(this.config, 'login'), {
+        return this.api.post(getAuthEndpointPath(this.config, 'login'), {
             username,
             password,
             recaptchaToken,
             isChallengeResponse: isChallengeResponse ?? false,
-        })
-            .pipe(tap((res) => {
-            if (res.accessToken || res.mfaRequired || res.passwordExpired) {
-                this.resetLockout(cleanUsername);
-            }
-        }), catchError((err) => {
-            if (err?.status === 401 || err?.status === 423) {
-                this.recordFailedAttempt(cleanUsername);
-            }
-            return throwError(() => err);
-        }));
+        });
     }
     /** Silently refresh the access token via the HttpOnly session cookie. */
     refresh() {
@@ -13953,39 +13955,13 @@ class IAuthService {
             confirmPassword,
         });
     }
-    // ─── Login lockout helpers (sessionStorage per-username) ─────────────────────
-    getLockoutData(username) {
-        try {
-            const raw = sessionStorage.getItem(`${LOCK_STORAGE_KEY}_${username}`);
-            const data = raw ? JSON.parse(raw) : { attempts: 0, lockedUntil: null, lastAttemptAt: null };
-            if (data.lastAttemptAt && Date.now() - data.lastAttemptAt >= IDLE_RESET_MS) {
-                return { attempts: 0, lockedUntil: null, lastAttemptAt: null };
-            }
-            return data;
-        }
-        catch {
-            return { attempts: 0, lockedUntil: null, lastAttemptAt: null };
-        }
-    }
-    recordFailedAttempt(username) {
-        const data = this.getLockoutData(username);
-        data.attempts += 1;
-        data.lastAttemptAt = Date.now();
-        if (data.attempts >= MAX_LOGIN_ATTEMPTS - 1) {
-            data.lockedUntil = Date.now() + LOCKOUT_DURATION_MS;
-        }
-        sessionStorage.setItem(`${LOCK_STORAGE_KEY}_${username}`, JSON.stringify(data));
-    }
-    resetLockout(username) {
-        sessionStorage.removeItem(`${LOCK_STORAGE_KEY}_${username}`);
-    }
     static ɵfac = i0.ɵɵngDeclareFactory({ minVersion: "12.0.0", version: "20.3.34", ngImport: i0, type: IAuthService, deps: [], target: i0.ɵɵFactoryTarget.Injectable });
     static ɵprov = i0.ɵɵngDeclareInjectable({ minVersion: "12.0.0", version: "20.3.34", ngImport: i0, type: IAuthService, providedIn: 'root' });
 }
 i0.ɵɵngDeclareClassMetadata({ minVersion: "12.0.0", version: "20.3.34", ngImport: i0, type: IAuthService, decorators: [{
             type: Injectable,
             args: [{ providedIn: 'root' }]
-        }] });
+        }], ctorParameters: () => [] });
 
 /**
  * Known API error codes surfaced by the platform services (mirrors the
