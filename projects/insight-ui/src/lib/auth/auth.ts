@@ -1,20 +1,36 @@
 import { HttpParams } from '@angular/common/http';
 import { inject, Injectable } from '@angular/core';
-import { Observable, throwError } from 'rxjs';
-import { catchError, map, tap } from 'rxjs/operators';
+import { Observable } from 'rxjs';
+import { map } from 'rxjs/operators';
 
 import { IApiService } from '../api/api';
 import { getAuthEndpointPath, I_AUTH_CONFIG, requireIdentityHost } from './auth-config';
 
 /**
- * Login lockout constants (local, client-side supplement to Keycloak
- * brute-force protection). 5 failed attempts → 1-minute suspend; counter
- * resets after 12h idle or a successful login.
+ * Prefix of the sessionStorage keys written by the former browser-only login
+ * lockout (removed). Login lockout is enforced by the identity server only;
+ * leftover keys are deleted once when the service is created.
  */
-const MAX_LOGIN_ATTEMPTS = 5;
-const LOCKOUT_DURATION_MS = 1 * 60 * 1000;
-const IDLE_RESET_MS = 12 * 60 * 60 * 1000;
-const LOCK_STORAGE_KEY = 'iam.mock.login_lockout';
+const LEGACY_LOCK_STORAGE_PREFIX = 'iam.mock.login_lockout';
+
+/** Delete leftover keys of the former browser-only login lockout. Never throws. */
+function clearLegacyLockoutKeys(): void {
+  try {
+    if (typeof sessionStorage === 'undefined') {
+      return;
+    }
+    const keys: string[] = [];
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const key = sessionStorage.key(i);
+      if (key?.startsWith(LEGACY_LOCK_STORAGE_PREFIX)) {
+        keys.push(key);
+      }
+    }
+    keys.forEach((key) => sessionStorage.removeItem(key));
+  } catch {
+    // Storage not available (private mode, blocked site data): nothing to clean.
+  }
+}
 
 /**
  * Unified login response. When MFA is required, only `mfa*` fields are set and
@@ -92,49 +108,31 @@ export class IAuthService {
   private readonly api = inject(IApiService);
   private readonly config = inject(I_AUTH_CONFIG);
 
+  constructor() {
+    clearLegacyLockoutKeys();
+  }
+
   private get identityUrl(): string {
     return requireIdentityHost(this.config);
   }
 
+  /**
+   * Log in against the identity host. Failed-login lockout is enforced by the
+   * server only: a locked account answers 423 with `retryAfter` (seconds) in
+   * the body, which is passed through unchanged.
+   */
   login(
     username: string,
     password: string,
     recaptchaToken?: string,
     isChallengeResponse?: boolean,
   ): Observable<ILoginResponse> {
-    const cleanUsername = username.trim().toLowerCase();
-
-    const lockData = this.getLockoutData(cleanUsername);
-    if (lockData.lockedUntil && lockData.lockedUntil > Date.now()) {
-      const retryAfter = Math.ceil((lockData.lockedUntil - Date.now()) / 1000);
-      return throwError(() => ({
-        status: 423,
-        message: 'Login access is temporarily restricted. Please try again in a few moments.',
-        detail: 'Login access is temporarily restricted. Please try again in a few moments.',
-        retryAfter,
-      }));
-    }
-
-    return this.api
-      .post<ILoginResponse>(getAuthEndpointPath(this.config, 'login'), {
-        username,
-        password,
-        recaptchaToken,
-        isChallengeResponse: isChallengeResponse ?? false,
-      })
-      .pipe(
-        tap((res) => {
-          if (res.accessToken || res.mfaRequired || res.passwordExpired) {
-            this.resetLockout(cleanUsername);
-          }
-        }),
-        catchError((err) => {
-          if (err?.status === 401 || err?.status === 423) {
-            this.recordFailedAttempt(cleanUsername);
-          }
-          return throwError(() => err);
-        }),
-      );
+    return this.api.post<ILoginResponse>(getAuthEndpointPath(this.config, 'login'), {
+      username,
+      password,
+      recaptchaToken,
+      isChallengeResponse: isChallengeResponse ?? false,
+    });
   }
 
   /** Silently refresh the access token via the HttpOnly session cookie. */
@@ -266,38 +264,5 @@ export class IAuthService {
       newPassword,
       confirmPassword,
     });
-  }
-
-  // ─── Login lockout helpers (sessionStorage per-username) ─────────────────────
-
-  private getLockoutData(username: string): {
-    attempts: number;
-    lockedUntil: number | null;
-    lastAttemptAt: number | null;
-  } {
-    try {
-      const raw = sessionStorage.getItem(`${LOCK_STORAGE_KEY}_${username}`);
-      const data = raw ? JSON.parse(raw) : { attempts: 0, lockedUntil: null, lastAttemptAt: null };
-      if (data.lastAttemptAt && Date.now() - data.lastAttemptAt >= IDLE_RESET_MS) {
-        return { attempts: 0, lockedUntil: null, lastAttemptAt: null };
-      }
-      return data;
-    } catch {
-      return { attempts: 0, lockedUntil: null, lastAttemptAt: null };
-    }
-  }
-
-  private recordFailedAttempt(username: string): void {
-    const data = this.getLockoutData(username);
-    data.attempts += 1;
-    data.lastAttemptAt = Date.now();
-    if (data.attempts >= MAX_LOGIN_ATTEMPTS - 1) {
-      data.lockedUntil = Date.now() + LOCKOUT_DURATION_MS;
-    }
-    sessionStorage.setItem(`${LOCK_STORAGE_KEY}_${username}`, JSON.stringify(data));
-  }
-
-  private resetLockout(username: string): void {
-    sessionStorage.removeItem(`${LOCK_STORAGE_KEY}_${username}`);
   }
 }
